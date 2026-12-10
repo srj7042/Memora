@@ -27,11 +27,11 @@ npm run build
 
 ## Documentation
 
-- [ARCHITECTURE.md](./ARCHITECTURE.md)
-- [DATABASE.md](./DATABASE.md)
-- [PRIVACY.md](./PRIVACY.md)
-- [DEVELOPMENT.md](./DEVELOPMENT.md)
-- [TESTING.md](./TESTING.md)
+- [ARCHITECTURE.md](./docs/ARCHITECTURE.md)
+- [DATABASE.md](./docs/DATABASE.md)
+- [PRIVACY.md](./docs/PRIVACY.md)
+- [DEVELOPMENT.md](./docs/DEVELOPMENT.md)
+- [TESTING.md](./docs/TESTING.md)
 
 ## License
 
