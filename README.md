@@ -25,6 +25,10 @@ npm run build
 2. Enable **Developer mode**.
 3. Click **Load unpacked** and select the `dist/` directory.
 
+## Architecture
+
+![Memora AI Architecture](./docs/architecture-diagram.jpg)
+
 ## Documentation
 
 - [ARCHITECTURE.md](./docs/ARCHITECTURE.md)
