@@ -26,6 +26,7 @@ import {
 import {
   exportFullArchiveZip,
   exportSummariesMarkdown,
+  importArchiveFromZip,
   validateAndImportArchive,
 } from '../../engine/exportImport';
 import type { ProviderId, StorageStats } from '../../shared/types';
@@ -111,10 +112,11 @@ export default function StorageManagerView(): React.JSX.Element {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const text = await file.text();
-      const res = await validateAndImportArchive(text, db);
+      const res = file.name.toLowerCase().endsWith('.zip')
+        ? await importArchiveFromZip(await file.arrayBuffer(), db)
+        : await validateAndImportArchive(await file.text(), db);
       setStatus(
-        `Imported ${res.importedProjects} projects, ${res.importedConversations} conversations, ${res.importedMessages} messages, ${res.importedSnapshots} snapshots (${res.skippedDuplicates} duplicates skipped).`
+        `Imported ${res.importedProjects} projects, ${res.importedConversations} conversations, ${res.importedMessages} messages, ${res.importedSnapshots} snapshots (${res.skippedDuplicates} duplicates skipped, ${res.skippedInvalid} invalid skipped).`
       );
       await refresh();
     } catch (err) {
@@ -261,7 +263,7 @@ export default function StorageManagerView(): React.JSX.Element {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".json,application/json"
+            accept=".json,.zip,application/json,application/zip"
             onChange={(e) => void handleImportFile(e)}
             className="hidden"
           />

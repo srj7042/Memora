@@ -14,8 +14,69 @@ import {
 } from '../shared/messaging';
 import type { ActiveTabContext } from '../shared/types';
 
+export const ALLOWED_DASHBOARD_ROUTES = new Set([
+  'overview',
+  'conversations',
+  'projects',
+  'memory-library',
+  'providers',
+  'storage',
+  'settings',
+  'privacy',
+]);
+
+const PRIVILEGED_MESSAGE_TYPES = new Set<string>([
+  'GET_ACTIVE_TAB_CONTEXT',
+  'GET_SETTINGS',
+  'UPDATE_SETTINGS',
+  'OPEN_DASHBOARD',
+  'CAPTURE_SNAPSHOT_REQUEST',
+  'DROP_MEMORY_REQUEST',
+]);
+
+export function sanitizeDashboardRoute(route?: string): string | undefined {
+  if (!route) return undefined;
+  return ALLOWED_DASHBOARD_ROUTES.has(route) ? route : undefined;
+}
+
+export function isExtensionPageSender(sender: chrome.runtime.MessageSender): boolean {
+  if (typeof chrome === 'undefined' || !chrome.runtime?.id) return false;
+  if (sender.id !== chrome.runtime.id) return false;
+  const extensionOrigin = chrome.runtime.getURL('');
+  return typeof sender.url === 'string' && sender.url.startsWith(extensionOrigin);
+}
+
+export function validateContentProviderSender(
+  sender: chrome.runtime.MessageSender,
+  claimedProvider: unknown
+): { ok: true } | { ok: false; error: string } {
+  if (!sender.tab) {
+    return { ok: false, error: 'Content script message must originate from a tab.' };
+  }
+  const tabUrl = sender.tab.url;
+  if (!tabUrl) {
+    return { ok: false, error: 'Sender tab URL is unavailable.' };
+  }
+  const detected = detectProviderFromUrl(tabUrl);
+  if (!detected || detected.provider !== claimedProvider) {
+    return { ok: false, error: 'Sender tab URL does not match claimed AI provider.' };
+  }
+  return { ok: true };
+}
+
+async function configureStorageAccessLevel(): Promise<void> {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local?.setAccessLevel) {
+      await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+    }
+  } catch {
+    // Ignore if unsupported in current browser version or test environment
+  }
+}
+
 async function initializeExtensionState(): Promise<void> {
   try {
+    await configureStorageAccessLevel();
     await db.open();
     await seedDefaultProvidersIfEmpty(db);
     await getSettings(db);
@@ -24,13 +85,17 @@ async function initializeExtensionState(): Promise<void> {
   }
 }
 
-chrome.runtime.onInstalled.addListener(() => {
-  void initializeExtensionState();
-});
+if (typeof chrome !== 'undefined' && chrome.runtime) {
+  void configureStorageAccessLevel();
 
-chrome.runtime.onStartup.addListener(() => {
-  void initializeExtensionState();
-});
+  chrome.runtime.onInstalled?.addListener(() => {
+    void initializeExtensionState();
+  });
+
+  chrome.runtime.onStartup?.addListener(() => {
+    void initializeExtensionState();
+  });
+}
 
 async function sendTabMessageWithAutoInject<T = unknown>(
   tabId: number,
@@ -80,7 +145,7 @@ async function resolveActiveTabContext(): Promise<ActiveTabContext> {
   }
 
   const url = tab.url ?? '';
-  const descriptor = detectProviderFromUrl(url);
+  const descriptor = url ? detectProviderFromUrl(url) : null;
 
   if (!descriptor) {
     return {
@@ -209,7 +274,8 @@ async function handleDropMemory(
 
 async function openDashboardTab(route?: string): Promise<void> {
   const baseUrl = chrome.runtime.getURL('dashboard.html');
-  const targetUrl = route ? `${baseUrl}#${route}` : baseUrl;
+  const safeRoute = sanitizeDashboardRoute(route);
+  const targetUrl = safeRoute ? `${baseUrl}#${safeRoute}` : baseUrl;
   const existing = await chrome.tabs.query({ url: `${baseUrl}*` });
   if (existing.length > 0 && existing[0]?.id !== undefined) {
     await chrome.tabs.update(existing[0].id, { active: true, url: targetUrl });
@@ -221,92 +287,138 @@ async function openDashboardTab(route?: string): Promise<void> {
   await chrome.tabs.create({ url: targetUrl });
 }
 
-chrome.runtime.onMessage.addListener(
-  (
-    message: RuntimeMessage,
-    _sender: chrome.runtime.MessageSender,
-    sendResponse: (response: RuntimeResponse) => void
-  ) => {
-    void (async () => {
-      try {
-        switch (message.type) {
-          case 'PING': {
-            sendResponse({ ok: true, data: { status: 'alive', timestamp: Date.now() } });
-            break;
-          }
-          case 'GET_ACTIVE_TAB_CONTEXT': {
-            const ctx = await resolveActiveTabContext();
-            sendResponse({ ok: true, data: ctx });
-            break;
-          }
-          case 'GET_SETTINGS': {
-            const settings = await getSettings(db);
-            sendResponse({ ok: true, data: settings });
-            break;
-          }
-          case 'UPDATE_SETTINGS': {
-            const updated = await updateSettings(message.payload, db);
-            sendResponse({ ok: true, data: updated });
-            break;
-          }
-          case 'OPEN_DASHBOARD': {
-            await openDashboardTab(message.route);
-            sendResponse({ ok: true, data: true });
-            break;
-          }
-          case 'PROVIDER_STATUS_REPORT': {
-            await db.provider_connections.update(message.payload.provider, {
-              lastSeenAt: Date.now(),
-            });
-            sendResponse({ ok: true, data: true });
-            break;
-          }
-          case 'AUTO_BACKUP_MESSAGES': {
-            const res = await upsertCapturedConversation(
-              {
-                ...message.payload,
-                isAutoBackup: true,
-              },
-              db
-            );
-            if (!res.skipped && res.conversation && (res.addedMessages > 0 || res.updatedMessages > 0)) {
-              const settings = await getSettings(db);
-              if (settings.autoSummaryEnabled) {
-                await createMemorySnapshotFromConversation(res.conversation, 'quick', db);
-              }
-            }
-            await db.provider_connections.update(message.payload.provider, {
-              lastSeenAt: Date.now(),
-              adapterStatus: 'ready',
-              lastError: null,
-            });
-            sendResponse({ ok: true, data: res });
-            break;
-          }
-          case 'CAPTURE_SNAPSHOT_REQUEST': {
-            const res = await handleManualCapture(message.payload.mode, message.payload.projectId);
-            sendResponse(res);
-            break;
-          }
-          case 'DROP_MEMORY_REQUEST': {
-            const res = await handleDropMemory(message.payload.snapshotId, message.payload.mode);
-            sendResponse(res);
-            break;
-          }
-          default: {
-            sendResponse({
-              ok: false,
-              code: 'UNKNOWN_ERROR',
-              error: 'Unsupported message type.',
-            });
-          }
-        }
-      } catch (err) {
-        const friendly = toUserFriendlyError(err);
-        sendResponse({ ok: false, code: friendly.code, error: friendly.message });
+if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener(
+    (
+      message: RuntimeMessage,
+      sender: chrome.runtime.MessageSender,
+      sendResponse: (response: RuntimeResponse) => void
+    ) => {
+      if (sender.id !== chrome.runtime.id) {
+        sendResponse({ ok: false, code: 'PERMISSION_DENIED', error: 'Untrusted sender.' });
+        return false;
       }
-    })();
 
-    return true;
-  }
-);
+      if (!message || typeof message.type !== 'string') {
+        sendResponse({ ok: false, code: 'UNKNOWN_MESSAGE', error: 'Malformed message.' });
+        return false;
+      }
+
+      if (PRIVILEGED_MESSAGE_TYPES.has(message.type) && !isExtensionPageSender(sender)) {
+        sendResponse({
+          ok: false,
+          code: 'PERMISSION_DENIED',
+          error: 'Privileged action restricted to extension pages.',
+        });
+        return false;
+      }
+
+      if (message.type === 'AUTO_BACKUP_MESSAGES' || message.type === 'PROVIDER_STATUS_REPORT') {
+        const payload = (message as { payload?: { provider?: unknown } }).payload;
+        if (!payload || typeof payload !== 'object') {
+          sendResponse({ ok: false, code: 'UNKNOWN_MESSAGE', error: 'Missing message payload.' });
+          return false;
+        }
+        const check = validateContentProviderSender(sender, payload.provider);
+        if (!check.ok) {
+          sendResponse({ ok: false, code: 'PERMISSION_DENIED', error: check.error });
+          return false;
+        }
+      }
+
+      void (async () => {
+        try {
+          switch (message.type) {
+            case 'PING': {
+              sendResponse({ ok: true, data: { status: 'alive', timestamp: Date.now() } });
+              break;
+            }
+            case 'GET_ACTIVE_TAB_CONTEXT': {
+              const ctx = await resolveActiveTabContext();
+              sendResponse({ ok: true, data: ctx });
+              break;
+            }
+            case 'GET_SETTINGS': {
+              const settings = await getSettings(db);
+              sendResponse({ ok: true, data: settings });
+              break;
+            }
+            case 'UPDATE_SETTINGS': {
+              if (!message.payload || typeof message.payload !== 'object') {
+                sendResponse({ ok: false, code: 'UNKNOWN_MESSAGE', error: 'Invalid settings payload.' });
+                break;
+              }
+              const updated = await updateSettings(message.payload, db);
+              sendResponse({ ok: true, data: updated });
+              break;
+            }
+            case 'OPEN_DASHBOARD': {
+              await openDashboardTab(message.route);
+              sendResponse({ ok: true, data: true });
+              break;
+            }
+            case 'PROVIDER_STATUS_REPORT': {
+              await db.provider_connections.update(message.payload.provider, {
+                lastSeenAt: Date.now(),
+              });
+              sendResponse({ ok: true, data: true });
+              break;
+            }
+            case 'AUTO_BACKUP_MESSAGES': {
+              const res = await upsertCapturedConversation(
+                {
+                  ...message.payload,
+                  isAutoBackup: true,
+                },
+                db
+              );
+              if (!res.skipped && res.conversation && (res.addedMessages > 0 || res.updatedMessages > 0)) {
+                const settings = await getSettings(db);
+                if (settings.autoSummaryEnabled) {
+                  await createMemorySnapshotFromConversation(res.conversation, 'quick', db);
+                }
+              }
+              await db.provider_connections.update(message.payload.provider, {
+                lastSeenAt: Date.now(),
+                adapterStatus: 'ready',
+                lastError: null,
+              });
+              sendResponse({ ok: true, data: res });
+              break;
+            }
+            case 'CAPTURE_SNAPSHOT_REQUEST': {
+              if (!message.payload || typeof message.payload !== 'object') {
+                sendResponse({ ok: false, code: 'UNKNOWN_MESSAGE', error: 'Invalid capture payload.' });
+                break;
+              }
+              const res = await handleManualCapture(message.payload.mode, message.payload.projectId);
+              sendResponse(res);
+              break;
+            }
+            case 'DROP_MEMORY_REQUEST': {
+              if (!message.payload || typeof message.payload !== 'object') {
+                sendResponse({ ok: false, code: 'UNKNOWN_MESSAGE', error: 'Invalid drop payload.' });
+                break;
+              }
+              const res = await handleDropMemory(message.payload.snapshotId, message.payload.mode);
+              sendResponse(res);
+              break;
+            }
+            default: {
+              sendResponse({
+                ok: false,
+                code: 'UNKNOWN_MESSAGE',
+                error: 'Unsupported message type.',
+              });
+            }
+          }
+        } catch (err) {
+          const friendly = toUserFriendlyError(err);
+          sendResponse({ ok: false, code: friendly.code, error: friendly.message });
+        }
+      })();
+
+      return true;
+    }
+  );
+}
